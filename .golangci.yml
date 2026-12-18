@@ -1,0 +1,48 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose # unclosed HTTP response bodies leak connections
+    - copyloopvar # redundant loop-variable copies
+    - errcheck # unchecked errors
+    - errorlint # errors.Is/As and %w instead of == and type asserts
+    - gocritic # common bug and style checks, default set
+    - gosec # security smells
+    - govet # vet with every analyzer except the two disabled below
+    - misspell # typos in comments and strings
+    - noctx # HTTP requests must carry a context
+    - nolintlint # nolint needs a linter name and a reason
+    - perfsprint # fmt.Sprintf where strconv or concatenation is cheaper
+    - revive # style and exported-API conventions
+    - staticcheck # broad static analysis
+    - thelper # test helpers must call t.Helper()
+    - testifylint # correct testify argument order and assertion choice
+    - unconvert # needless type conversions
+    - unparam # unused params and constant returns
+    - usestdlibvars # http.MethodGet over "GET"
+  settings:
+    gosec:
+      config:
+        global:
+          nosec: true # ignore #nosec so only audited //nolint suppresses
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # struct packing is noise for a CLI and tests
+        - shadow # err shadowing is idiomatic in table tests
+    thelper:
+      tb:
+        name: false # keep existing tb/t naming; only enforce t.Helper()
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - berth.io/berth
