@@ -809,10 +809,18 @@ func TestRenderPolicyLockVAP(t *testing.T) {
 		authExpr, ok := findVariable(t, policy.Spec.Variables, "isAuthorized")
 		require.True(t, ok)
 		assert.Contains(t, authExpr, "(request.userInfo.username in variables.allowedSubjects)")
+
+		nsLockExpr, ok := findVariable(t, policy.Spec.Variables, "isLockedNamespaceObject")
+		require.True(t, ok)
+		assert.Contains(t, nsLockExpr, "object.metadata.?name.orValue('') in variables.protectedNamespaces")
+		assert.Contains(t, nsLockExpr, "oldObject.metadata.?name.orValue('') in variables.protectedNamespaces")
 	})
 
 	t.Run("negative cases and direct CEL validation", func(t *testing.T) {
-		_, err := RenderPolicyLockVAP(nil)
+		_, err := buildAllowedPortsExpr(nil)
+		require.ErrorContains(t, err, "at least one port")
+
+		_, err = RenderPolicyLockVAP(nil)
 		require.ErrorContains(t, err, "must not be nil")
 
 		bad := config.DefaultSpec()

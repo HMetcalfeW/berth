@@ -188,7 +188,9 @@ func buildPolicyLockVariables(lockedNS, protectedNS, allowedSubjects []string) (
 		{
 			Name: "isLockedNamespaceObject",
 			Expression: "request.resource.group == '' && request.resource.resource == 'namespaces' && " +
-				"request.name in variables.protectedNamespaces",
+				"(request.name in variables.protectedNamespaces || " +
+				"(object != null && object.metadata.?name.orValue('') in variables.protectedNamespaces) || " +
+				"(oldObject != null && oldObject.metadata.?name.orValue('') in variables.protectedNamespaces))",
 		},
 		{
 			Name: "isLockedNamespacedPolicy",

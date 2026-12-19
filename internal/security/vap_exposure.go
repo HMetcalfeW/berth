@@ -2,6 +2,7 @@ package security
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -256,6 +257,9 @@ func buildCELStringMap(m map[string]string) (string, error) {
 }
 
 func buildAllowedPortsExpr(ports []config.ServicePortSpec) (string, error) {
+	if len(ports) == 0 {
+		return "", errors.New("exposed service must declare at least one port")
+	}
 	sorted := slices.Clone(ports)
 	slices.SortFunc(sorted, func(a, b config.ServicePortSpec) int {
 		if c := cmp.Compare(a.Port, b.Port); c != 0 {
