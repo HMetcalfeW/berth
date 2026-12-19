@@ -312,6 +312,17 @@ LEASE_STATE="${BERTH_RUN}/lease.state"
 TIMER_UNIT="berth-maint-close.timer"
 TIMER_DROPIN_DIR="/run/systemd/system/${TIMER_UNIT}.d"
 WG_CONF="/etc/wireguard/wg0.conf"
+K3S_BIN="/usr/local/bin/k3s"
+K3S_CONFIG="/etc/rancher/k3s/config.yaml"
+AUDIT_POLICY="/etc/rancher/k3s/audit-policy.yaml"
+PSA_CONFIG="/etc/rancher/k3s/psa-config.yaml"
+ADMIN_KUBECONFIG="/etc/rancher/k3s/k3s.yaml"
+K3S_TLS_DIR="/var/lib/rancher/k3s/server/tls"
+K3S_STATE_DB="/var/lib/rancher/k3s/server/db/state.db"
+K3S_STATE_DB_WAL="${K3S_STATE_DB}-wal"
+AUDIT_DIR="/var/log/kubernetes"
+AUDIT_LOG="${AUDIT_DIR}/audit.log"
+KUBELET_PODS_DIR="/var/lib/kubelet/pods"
 WG_TMP_DIR=""
 
 cleanup_wg_tmp() {
@@ -668,24 +679,356 @@ cmd_wg_peer_replace() {
   printf '%s\n' "${dump_out}" | awk -F'\t' 'BEGIN{OFS="\t"} NR==1{$1="(hidden)"} {print}'
 }
 
+is_valid_ipv4() {
+  local ip="$1"
+  if [[ ! "${ip}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    return 1
+  fi
+  local o1="${BASH_REMATCH[1]}"
+  local o2="${BASH_REMATCH[2]}"
+  local o3="${BASH_REMATCH[3]}"
+  local o4="${BASH_REMATCH[4]}"
+  local octet
+  for octet in "${o1}" "${o2}" "${o3}" "${o4}"; do
+    if [ $((10#${octet})) -gt 255 ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+resolve_expected_vmnet_gw() {
+  local gw="" key val _ip _cidr ifindex lease_file
+  if [ -r "${LEASE_STATE}" ] && [ ! -L "${LEASE_STATE}" ]; then
+    read -r _ip gw _cidr < "${LEASE_STATE}" || true
+  fi
+  if [ -z "${gw}" ] && [ -r /sys/class/net/eth0/ifindex ]; then
+    ifindex="$(tr -d '[:space:]' < /sys/class/net/eth0/ifindex)"
+    if [[ "${ifindex}" =~ ^[0-9]+$ ]]; then
+      lease_file="/run/systemd/netif/leases/${ifindex}"
+      if [ -r "${lease_file}" ] && [ ! -L "${lease_file}" ]; then
+        while IFS='=' read -r key val || [ -n "${key}" ]; do
+          case "${key}" in
+            ROUTER)
+              val="${val%$'\r'}"
+              gw="${val%% *}"
+              break
+              ;;
+          esac
+        done < "${lease_file}"
+      fi
+    fi
+  fi
+  if [ -z "${gw}" ] && command -v ip >/dev/null 2>&1; then
+    gw="$(ip -4 route show default dev eth0 2>/dev/null | awk 'NR==1 {for (i=1; i<=NF; i++) if ($i == "via" && (i+1) <= NF) {print $(i+1); exit}}')"
+  fi
+  if [ -n "${gw}" ] && is_valid_ipv4 "${gw}"; then
+    printf '%s' "${gw}"
+    return 0
+  fi
+  return 1
+}
+
+verify_coredns_upstream() {
+  local expected_gw="$1"
+  local expected_conf="forward . ${expected_gw}:53"
+  local cm_conf pods_raw pods_trimmed coredns_pod pod_conf pod_uid kubelet_conf
+
+  if [ ! -f "${ADMIN_KUBECONFIG}" ] || [ -L "${ADMIN_KUBECONFIG}" ]; then
+    printf 'berth-maint: required admin kubeconfig missing or symlink: %s\n' "${ADMIN_KUBECONFIG}" >&2
+    return 1
+  fi
+
+  if ! cm_conf="$("${K3S_BIN}" kubectl --kubeconfig "${ADMIN_KUBECONFIG}" -n kube-system get configmap berth-upstream-dns -o jsonpath='{.data.upstream\.conf}')"; then
+    printf 'berth-maint: failed to read kube-system/configmap/berth-upstream-dns\n' >&2
+    return 1
+  fi
+  cm_conf="${cm_conf%$'\r'}"
+  if [ "${cm_conf}" != "${expected_conf}" ]; then
+    printf 'berth-maint: ConfigMap/berth-upstream-dns mismatch (got %q, want %q)\n' "${cm_conf}" "${expected_conf}" >&2
+    return 1
+  fi
+
+  if ! pods_raw="$("${K3S_BIN}" kubectl --kubeconfig "${ADMIN_KUBECONFIG}" -n kube-system get pods -l k8s-app=kube-dns --field-selector=status.phase=Running -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{$name := .metadata.name}}{{range .status.conditions}}{{if and (eq .type "Ready") (eq .status "True")}}{{$name}} {{end}}{{end}}{{end}}{{end}}')"; then
+    printf 'berth-maint: failed to locate ready CoreDNS pod\n' >&2
+    return 1
+  fi
+  pods_trimmed="${pods_raw//[[:space:]]/}"
+  if [ -z "${pods_trimmed}" ]; then
+    printf 'berth-maint: no ready non-terminating CoreDNS pod found in kube-system\n' >&2
+    return 1
+  fi
+
+  local -a coredns_pods=()
+  read -r -a coredns_pods <<< "${pods_raw}"
+  for coredns_pod in "${coredns_pods[@]}"; do
+    if [[ ! "${coredns_pod}" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+      printf 'berth-maint: invalid CoreDNS pod name: %q\n' "${coredns_pod}" >&2
+      return 1
+    fi
+    if pod_conf="$("${K3S_BIN}" kubectl --kubeconfig "${ADMIN_KUBECONFIG}" -n kube-system exec "${coredns_pod}" -- cat /etc/coredns/upstream/upstream.conf 2>/dev/null)"; then
+      :
+    else
+      # Upstream CoreDNS distroless images omit /bin/cat; fall back to kubelet's
+      # bind-mounted ConfigMap volume file on the node when present.
+      pod_uid="$("${K3S_BIN}" kubectl --kubeconfig "${ADMIN_KUBECONFIG}" -n kube-system get pod "${coredns_pod}" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+      if [[ ! "${pod_uid}" =~ ^[0-9a-fA-F-]+$ ]]; then
+        printf 'berth-maint: failed to inspect mounted upstream.conf for CoreDNS pod %s\n' "${coredns_pod}" >&2
+        return 1
+      fi
+      kubelet_conf="${KUBELET_PODS_DIR}/${pod_uid}/volumes/kubernetes.io~configmap/upstream-dns/upstream.conf"
+      if [ ! -r "${kubelet_conf}" ]; then
+        printf 'berth-maint: CoreDNS mounted upstream.conf unreadable for pod %s\n' "${coredns_pod}" >&2
+        return 1
+      fi
+      pod_conf="$(cat "${kubelet_conf}")"
+    fi
+    pod_conf="${pod_conf%$'\r'}"
+    if [ "${pod_conf}" != "${expected_conf}" ]; then
+      printf 'berth-maint: CoreDNS pod %s mounted upstream.conf mismatch (got %q, want %q)\n' "${coredns_pod}" "${pod_conf}" "${expected_conf}" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+dns_query_check() {
+  local expect="$1"
+  local qname="$2"
+  local out answer_lines
+
+  if command -v dig >/dev/null 2>&1; then
+    if ! out="$(dig +noall +comments +answer +time=2 +tries=1 "@${CLUSTER_DNS_IP}" "${qname}" A)"; then
+      printf 'berth-maint: dig query failed for %s against %s\n' "${qname}" "${CLUSTER_DNS_IP}" >&2
+      return 1
+    fi
+    answer_lines="$(printf '%s\n' "${out}" | awk 'NF && $0 !~ /^[[:space:]]*;/ {print}')"
+    if [ "${expect}" = "ok" ]; then
+      if [[ "${out}" == *"status: "* ]] && [[ "${out}" != *"status: NOERROR"* ]]; then
+        printf 'berth-maint: DNS query for %s did not return NOERROR\n' "${qname}" >&2
+        return 1
+      fi
+      if [ -z "${answer_lines}" ]; then
+        printf 'berth-maint: DNS query for %s returned no answer records\n' "${qname}" >&2
+        return 1
+      fi
+      return 0
+    fi
+    if [ -n "${answer_lines}" ]; then
+      printf 'berth-maint: unpermitted domain %s unexpectedly resolved via %s\n' "${qname}" "${CLUSTER_DNS_IP}" >&2
+      return 1
+    fi
+    if [[ "${out}" != *"status: NXDOMAIN"* ]]; then
+      printf 'berth-maint: unpermitted domain %s did not return NXDOMAIN via %s\n' "${qname}" "${CLUSTER_DNS_IP}" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${CLUSTER_DNS_IP}" "${qname}" "${expect}" <<'PY'
+import socket, struct, sys
+
+server, name, expect = sys.argv[1], sys.argv[2], sys.argv[3]
+txid = 0x4254
+labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.rstrip(".").split(".") if p)
+packet = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack("!HH", 1, 1)
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(2.0)
+try:
+    sock.sendto(packet, (server, 53))
+    resp, _ = sock.recvfrom(512)
+finally:
+    sock.close()
+
+if len(resp) < 12 or struct.unpack("!H", resp[:2])[0] != txid:
+    sys.stderr.write("berth-maint: malformed DNS response from %s\n" % server)
+    sys.exit(1)
+
+flags, _qd, ancount = struct.unpack("!HHH", resp[2:8])
+if (flags & 0x8000) == 0:
+    sys.stderr.write("berth-maint: non-response DNS packet from %s\n" % server)
+    sys.exit(1)
+rcode = flags & 0x0F
+if expect == "ok":
+    if rcode != 0 or ancount < 1:
+        sys.stderr.write("berth-maint: DNS query for %s failed (rcode=%d ancount=%d)\n" % (name, rcode, ancount))
+        sys.exit(1)
+elif expect == "nxdomain":
+    if rcode != 3 or ancount != 0:
+        sys.stderr.write("berth-maint: unpermitted domain %s expected NXDOMAIN (rcode=%d ancount=%d)\n" % (name, rcode, ancount))
+        sys.exit(1)
+else:
+    sys.exit(2)
+PY
+    return $?
+  fi
+
+  printf 'berth-maint: dns-probe requires dig or python3\n' >&2
+  return 1
+}
+
 cmd_dns_probe() {
   [ "$#" -eq 0 ] || { printf 'berth-maint: dns-probe accepts no arguments\n' >&2; exit 2; }
-  local svc_ans api_ans
-  svc_ans="$(dig +short +time=2 +tries=1 "@${CLUSTER_DNS_IP}" kubernetes.default.svc.cluster.local)"
-  [ -n "${svc_ans}" ]
-  api_ans="$(dig +short +time=2 +tries=1 "@${CLUSTER_DNS_IP}" "api.${PRIVATE_DOMAIN}")"
-  [ -n "${api_ans}" ]
-  if [ -r "${LEASE_STATE}" ]; then
-    local _ip gw _cidr
-    read -r _ip gw _cidr < "${LEASE_STATE}"
-    grep -qx "nameserver ${gw}" /etc/resolv.conf
+  local expected_gw nonce
+  if ! expected_gw="$(resolve_expected_vmnet_gw)"; then
+    printf 'berth-maint: dns-probe could not determine expected vmnet gateway\n' >&2
+    exit 1
   fi
+  if [ ! -r /etc/resolv.conf ] || ! grep -qx "nameserver ${expected_gw}" /etc/resolv.conf; then
+    printf 'berth-maint: /etc/resolv.conf missing expected nameserver %s\n' "${expected_gw}" >&2
+    exit 1
+  fi
+  if [ ! -f "${K3S_BIN}" ] || [ -L "${K3S_BIN}" ] || [ ! -x "${K3S_BIN}" ]; then
+    printf 'berth-maint: k3s binary missing or invalid: %s\n' "${K3S_BIN}" >&2
+    exit 1
+  fi
+  verify_coredns_upstream "${expected_gw}"
+  dns_query_check ok kubernetes.default.svc.cluster.local
+  dns_query_check ok "api.${PRIVATE_DOMAIN}"
+  nonce="$(openssl rand -hex 6 2>/dev/null || printf '%s-%s' "$(date -u '+%s')" "$$")"
+  if [[ ! "${nonce}" =~ ^[A-Za-z0-9-]+$ ]]; then
+    nonce="$(date -u '+%s')-$$"
+  fi
+  dns_query_check nxdomain "probe-${nonce}.unpermitted.berth-probe.invalid"
+  printf 'dns-probe: ok gw=%s cluster_dns=%s\n' "${expected_gw}" "${CLUSTER_DNS_IP}"
+}
+
+parse_cert_epoch() {
+  local ts="$1"
+  local epoch="" ts_no_tz
+  if epoch="$(LC_ALL=C date -u -d "${ts}" '+%s' 2>/dev/null)" && [[ "${epoch}" =~ ^-?[0-9]+$ ]]; then
+    printf '%s' "${epoch}"
+    return 0
+  fi
+  if epoch="$(LC_ALL=C date -u -j -f '%b %e %T %Y %Z' "${ts}" '+%s' 2>/dev/null)" && [[ "${epoch}" =~ ^-?[0-9]+$ ]]; then
+    printf '%s' "${epoch}"
+    return 0
+  fi
+  ts_no_tz="${ts% GMT}"
+  ts_no_tz="${ts_no_tz% UTC}"
+  if epoch="$(LC_ALL=C date -u -j -f '%b %e %T %Y' "${ts_no_tz}" '+%s' 2>/dev/null)" && [[ "${epoch}" =~ ^-?[0-9]+$ ]]; then
+    printf '%s' "${epoch}"
+    return 0
+  fi
+  return 1
+}
+
+cert_days_remaining() {
+  local cert="$1"
+  local not_after="$2"
+  local now_epoch end_epoch diff days
+  now_epoch="$(date -u '+%s')"
+  if [ -n "${not_after}" ] && end_epoch="$(parse_cert_epoch "${not_after}")"; then
+    diff=$((end_epoch - now_epoch))
+    if [ "${diff}" -lt 0 ]; then
+      days=$(( (diff - 86399) / 86400 ))
+    else
+      days=$((diff / 86400))
+    fi
+    printf '%d' "${days}"
+    return 0
+  fi
+  if ! openssl x509 -in "${cert}" -noout -checkend 0 >/dev/null 2>&1; then
+    printf -- '-1'
+    return 0
+  fi
+  local lo=0 hi=7300 mid
+  while [ "${lo}" -lt "${hi}" ]; do
+    mid=$(( (lo + hi + 1) / 2 ))
+    if openssl x509 -in "${cert}" -noout -checkend $((mid * 86400)) >/dev/null 2>&1; then
+      lo="${mid}"
+    else
+      hi=$((mid - 1))
+    fi
+  done
+  printf '%d' "${lo}"
+}
+
+summarize_audit_log() {
+  if [ ! -r "${AUDIT_LOG}" ] || [ -L "${AUDIT_LOG}" ]; then
+    printf 'audit_log=unavailable\n'
+    return 0
+  fi
+  local total_lines total_bytes
+  total_lines="$(wc -l < "${AUDIT_LOG}" | tr -d '[:space:]')"
+  total_bytes="$(wc -c < "${AUDIT_LOG}" | tr -d '[:space:]')"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${AUDIT_LOG}" "${total_lines}" "${total_bytes}" <<'PY' || true
+import json, os, re, sys
+
+path, total_lines, total_bytes = sys.argv[1], sys.argv[2], sys.argv[3]
+max_scan_bytes = 262144
+max_sample_lines = 50
+max_shown_lines = 20
+safe_re = re.compile(r"[^A-Za-z0-9._:@/+-]")
+
+def clean(val, limit=64):
+    if not isinstance(val, str):
+        val = str(val) if val is not None else "-"
+    val = safe_re.sub("_", val.strip())
+    return (val[:limit] or "-")
+
+try:
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        if size > max_scan_bytes:
+            fh.seek(size - max_scan_bytes)
+            fh.readline()
+        raw = fh.read(max_scan_bytes)
+except OSError:
+    print("audit_log=unreadable")
+    sys.exit(0)
+
+lines = [ln for ln in raw.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+sampled = lines[-max_sample_lines:]
+parsed = []
+unparsed = 0
+for ln in sampled:
+    try:
+        ev = json.loads(ln)
+    except ValueError:
+        unparsed += 1
+        continue
+    if not isinstance(ev, dict):
+        unparsed += 1
+        continue
+    ts = clean(ev.get("stageTimestamp") or ev.get("requestReceivedTimestamp") or "-", 32)
+    level = clean(ev.get("level") or "-", 24)
+    verb = clean(ev.get("verb") or "-", 24)
+    user_obj = ev.get("user")
+    user = clean(user_obj.get("username") if isinstance(user_obj, dict) else "-", 64)
+    obj_ref = ev.get("objectRef")
+    resource = clean(obj_ref.get("resource") if isinstance(obj_ref, dict) else "-", 48)
+    ns = clean(obj_ref.get("namespace") if isinstance(obj_ref, dict) else "-", 64)
+    resp = ev.get("responseStatus")
+    code = resp.get("code") if isinstance(resp, dict) else None
+    code_str = str(code) if isinstance(code, int) and not isinstance(code, bool) else "-"
+    parsed.append(
+        "%s level=%s verb=%s user=%s resource=%s namespace=%s status=%s"
+        % (ts, level, verb, user, resource, ns, code_str)
+    )
+
+shown = parsed[-max_shown_lines:]
+print(
+    "audit_log=%s total_lines=%s total_bytes=%s sampled=%d shown=%d unparsed=%d"
+    % (path, total_lines, total_bytes, len(sampled), len(shown), unparsed)
+)
+for row in shown:
+    print(row)
+PY
+    return 0
+  fi
+  printf 'audit_log=%s total_lines=%s total_bytes=%s\n' "${AUDIT_LOG}" "${total_lines}" "${total_bytes}"
 }
 
 cmd_diag() {
   [ "$#" -eq 0 ] || { printf 'berth-maint: diag accepts no arguments\n' >&2; exit 2; }
   printf '=== nftables ===\n'
-  /usr/sbin/nft list ruleset || true
+  /usr/sbin/nft -u list table inet berth || true
+  printf '=== cilium-nat ===\n'
+  /usr/sbin/nft list chain ip nat CILIUM_POST_nat 2>/dev/null || true
   printf '=== bpftool net ===\n'
   bpftool net || true
   printf '=== wireguard ===\n'
@@ -705,17 +1048,76 @@ cmd_diag() {
     done
   fi
   printf '=== cert-expiry ===\n'
-  local cert
-  for cert in /var/lib/rancher/k3s/server/tls/*.crt; do
-    if [ -f "${cert}" ]; then
-      printf '%s: ' "${cert}"
-      openssl x509 -in "${cert}" -noout -dates | tr '\n' ' '
-      printf '\n'
+  local cert dates_out dates_line not_after days_rem
+  for cert in "${K3S_TLS_DIR}"/*.crt; do
+    if [ -f "${cert}" ] && [ ! -L "${cert}" ]; then
+      if dates_out="$(openssl x509 -in "${cert}" -noout -dates 2>/dev/null)"; then
+        not_after="$(awk '/^notAfter=/ {sub(/^notAfter=/, ""); print; exit}' <<< "${dates_out}")"
+        days_rem="$(cert_days_remaining "${cert}" "${not_after}")"
+        dates_line="$(tr '\n' ' ' <<< "${dates_out}" | sed 's/[[:space:]]*$//')"
+        printf '%s: %s days_remaining=%s\n' "${cert}" "${dates_line}" "${days_rem}"
+      else
+        printf '%s: invalid-certificate days_remaining=unknown\n' "${cert}"
+      fi
     fi
   done
-  printf '=== audit-tail ===\n'
-  if [ -r /var/log/kubernetes/audit.log ]; then
-    tail -n 50 /var/log/kubernetes/audit.log || true
+  printf '=== audit-summary ===\n'
+  summarize_audit_log
+}
+
+emit_bounded_file() {
+  local label="$1"
+  local path="$2"
+  local size_bytes
+  if [ ! -f "${path}" ] || [ -L "${path}" ] || [ ! -r "${path}" ]; then
+    printf 'berth-maint: required regular file missing or symlink: %s\n' "${path}" >&2
+    return 1
+  fi
+  size_bytes="$(wc -c < "${path}" | tr -d '[:space:]')"
+  if [[ ! "${size_bytes}" =~ ^[0-9]+$ ]] || [ "${size_bytes}" -gt 16384 ]; then
+    printf 'berth-maint: file %s exceeds 16384-byte limit (%s bytes)\n' "${path}" "${size_bytes}" >&2
+    return 1
+  fi
+  printf '=== %s ===\n' "${label}"
+  if [ "${size_bytes}" -gt 0 ]; then
+    awk '1' "${path}"
+  fi
+}
+
+cmd_k3s_config_check() {
+  [ "$#" -eq 0 ] || { printf 'berth-maint: k3s-config-check accepts no arguments\n' >&2; exit 2; }
+  emit_bounded_file "k3s-config" "${K3S_CONFIG}"
+  emit_bounded_file "audit-policy" "${AUDIT_POLICY}"
+  emit_bounded_file "psa-config" "${PSA_CONFIG}"
+
+  if [ ! -d "${AUDIT_DIR}" ] || [ -L "${AUDIT_DIR}" ]; then
+    printf 'berth-maint: audit directory missing or symlink: %s\n' "${AUDIT_DIR}" >&2
+    exit 1
+  fi
+  printf '=== audit-dir-stat ===\n'
+  stat "${AUDIT_DIR}"
+
+  if [ ! -f "${AUDIT_LOG}" ] || [ -L "${AUDIT_LOG}" ]; then
+    printf 'berth-maint: audit log missing or symlink: %s\n' "${AUDIT_LOG}" >&2
+    exit 1
+  fi
+  printf '=== audit-log-stat ===\n'
+  stat "${AUDIT_LOG}"
+
+  printf '=== state-db-secretbox ===\n'
+  if [ -L "${K3S_STATE_DB}" ] || [ -L "${K3S_STATE_DB_WAL}" ]; then
+    printf 'berth-maint: state db or wal must not be a symlink: %s\n' "${K3S_STATE_DB}" >&2
+    exit 1
+  fi
+  if [ -f "${K3S_STATE_DB}" ] || [ -f "${K3S_STATE_DB_WAL}" ]; then
+    if { [ -f "${K3S_STATE_DB}" ] && LC_ALL=C grep -a -q -F 'k8s:enc:secretbox:v1:' "${K3S_STATE_DB}"; } || \
+       { [ -f "${K3S_STATE_DB_WAL}" ] && LC_ALL=C grep -a -q -F 'k8s:enc:secretbox:v1:' "${K3S_STATE_DB_WAL}"; }; then
+      printf 'secretbox_header_present=yes\n'
+    else
+      printf 'secretbox_header_present=no\n'
+    fi
+  else
+    printf 'state_db=missing\n'
   fi
 }
 
@@ -738,7 +1140,7 @@ cmd_wg_dump() {
 }
 
 if [ "$#" -lt 1 ]; then
-  printf 'usage: berth-maint <open|close|apt-upgrade|wg-peer-replace|dns-probe|diag|nft-list|ss-tlnp|wg-dump>\n' >&2
+  printf 'usage: berth-maint <open|close|apt-upgrade|wg-peer-replace|dns-probe|diag|k3s-config-check|nft-list|ss-tlnp|wg-dump>\n' >&2
   exit 2
 fi
 
@@ -751,6 +1153,7 @@ case "${subcmd}" in
   wg-peer-replace) cmd_wg_peer_replace "$@" ;;
   dns-probe) cmd_dns_probe "$@" ;;
   diag) cmd_diag "$@" ;;
+  k3s-config-check) cmd_k3s_config_check "$@" ;;
   nft-list) cmd_nft_list "$@" ;;
   ss-tlnp) cmd_ss_tlnp "$@" ;;
   wg-dump) cmd_wg_dump "$@" ;;
@@ -852,14 +1255,6 @@ validate_digest_ref() {
   validate_repo "${repo}"
 }
 
-validate_tarball_path() {
-  local path="$1"
-  if [[ -z "${path}" ]] || [[ "${path}" != /* ]] || [[ "${path}" == -* ]] || [[ "${path}" == *".."* ]]; then
-    return 1
-  fi
-  [ -f "${path}" ] && [ ! -L "${path}" ]
-}
-
 normalize_repo() {
   local repo="$1"
   local first="${repo%%/*}"
@@ -926,20 +1321,11 @@ verify_cri_arm64() {
 }
 
 cmd_import() {
-  local raw_tag="" tarball_path=""
-  if [ "$#" -eq 1 ]; then
-    raw_tag="$1"
-  elif [ "$#" -eq 2 ]; then
-    tarball_path="$1"
-    raw_tag="$2"
-    if ! validate_tarball_path "${tarball_path}"; then
-      printf 'berth-image-import: invalid tarball path: %s\n' "${tarball_path}" >&2
-      exit 2
-    fi
-  else
-    printf 'usage: berth-image-import import [<tarball>] <tag>\n' >&2
+  if [ "$#" -ne 1 ]; then
+    printf 'usage: berth-image-import import <tag>\n' >&2
     exit 2
   fi
+  local raw_tag="$1"
   if ! validate_tag_ref "${raw_tag}"; then
     printf 'berth-image-import: invalid OCI tag reference: %s\n' "${raw_tag}" >&2
     exit 2
@@ -948,11 +1334,7 @@ cmd_import() {
   norm_tag="$(normalize_tag_ref "${raw_tag}")"
   repo="${norm_tag%:*}"
 
-  if [ -n "${tarball_path}" ]; then
-    import_out="$(k3s ctr -n k8s.io images import --digests --base-name "${repo}" -- - < "${tarball_path}")"
-  else
-    import_out="$(k3s ctr -n k8s.io images import --digests --base-name "${repo}" -- -)"
-  fi
+  import_out="$(k3s ctr -n k8s.io images import --digests --base-name "${repo}" -- -)"
   unique_refs="$(printf '%s\n' "${import_out}" | awk '/^unpacking / {if (!seen[$2]++) print $2}')"
   unpack_count="$(printf '%s\n' "${unique_refs}" | awk 'NF {c++} END {print c+0}')"
   if [ "${unpack_count}" -ne 1 ]; then

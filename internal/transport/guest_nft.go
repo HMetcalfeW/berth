@@ -294,6 +294,7 @@ func RenderGuestSudoers() string {
 		"    /usr/local/libexec/berth-maint wg-peer-replace, \\",
 		"    /usr/local/libexec/berth-maint dns-probe, \\",
 		"    /usr/local/libexec/berth-maint diag, \\",
+		"    /usr/local/libexec/berth-maint k3s-config-check, \\",
 		"    /usr/local/libexec/berth-maint nft-list, \\",
 		"    /usr/local/libexec/berth-maint ss-tlnp, \\",
 		"    /usr/local/libexec/berth-maint wg-dump, \\",

@@ -130,6 +130,7 @@ func TestRenderGuestSSHDTmpfilesAndSudoers(t *testing.T) {
 	assert.NotContains(t, guestSudo, "--timer")
 	assert.Contains(t, guestSudo, `/usr/local/libexec/berth-maint open --mode pull`)
 	assert.Contains(t, guestSudo, `/usr/local/libexec/berth-maint wg-peer-replace`)
+	assert.Contains(t, guestSudo, `/usr/local/libexec/berth-maint k3s-config-check`)
 	assert.Contains(t, guestSudo, `/usr/local/libexec/berth-maint nft-list`)
 	assert.Contains(t, guestSudo, `/usr/local/libexec/berth-maint ss-tlnp`)
 	assert.Contains(t, guestSudo, `/usr/local/libexec/berth-maint wg-dump`)
@@ -257,6 +258,8 @@ func TestBerthMaintReadOnlyVerificationSubcommands(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, script, "/usr/sbin/nft -u list table inet berth")
+	assert.Contains(t, script, "/usr/sbin/nft list chain ip nat CILIUM_POST_nat")
+	assert.NotContains(t, script, "/usr/sbin/nft list ruleset")
 	assert.Contains(t, script, "ss -tlnp")
 	assert.Contains(t, script, `NR==1{$1="(hidden)"}`)
 
@@ -306,9 +309,9 @@ func TestBerthMaintReadOnlyVerificationSubcommands(t *testing.T) {
 		assert.Contains(t, string(out), "10.99.0.1:22")
 	})
 
-	t.Run("rejects any extra arguments on nft-list, ss-tlnp, and wg-dump", func(t *testing.T) {
+	t.Run("rejects any extra arguments on k3s-config-check, nft-list, ss-tlnp, and wg-dump", func(t *testing.T) {
 		t.Parallel()
-		for _, subcmd := range []string{"nft-list", "ss-tlnp", "wg-dump"} {
+		for _, subcmd := range []string{"k3s-config-check", "nft-list", "ss-tlnp", "wg-dump"} {
 			t.Run(subcmd, func(t *testing.T) {
 				t.Parallel()
 				//nolint:gosec // Executes generated berth-maint script inside t.TempDir().

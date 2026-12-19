@@ -177,6 +177,15 @@ type cliHarness struct {
 	ensureKeysErr error
 	commitKeysHit bool
 	commitKeysErr error
+	phaseBCalled  bool
+	phaseBK3sBin  string
+	phaseBK3sSHA  string
+	phaseBHelmBin string
+	phaseBHelmSHA string
+	phaseBErr     error
+	verifyK3sErr  error
+	verifyHelmErr error
+	verifyPKIDir  string
 	reconcileHit  bool
 	pfReadyStrict *bool
 	specPath      string
@@ -228,7 +237,10 @@ func newCLIHarness(t *testing.T) *cliHarness {
 			return h.vmSvc
 		},
 		newTransport: func() transportService { return h.trSvc },
-		newVerifier:  func() verifyService { return h.verifySvc },
+		newVerifier: func(pkiDir string) verifyService {
+			h.verifyPKIDir = pkiDir
+			return h.verifySvc
+		},
 		newVMSup: func(_ *config.ClusterSpec, _ <-chan os.Signal) (daemonRunner, error) {
 			if h.vmSupErr != nil {
 				return nil, h.vmSupErr
@@ -256,6 +268,20 @@ func newCLIHarness(t *testing.T) *cliHarness {
 		commitGuestKeys: func(_ *config.ClusterSpec, _ phaseAKeyMaterial) error {
 			h.commitKeysHit = true
 			return h.commitKeysErr
+		},
+		verifyK3sBin: func(_, _ string) error {
+			return h.verifyK3sErr
+		},
+		verifyHelmBin: func(_, _ string) error {
+			return h.verifyHelmErr
+		},
+		runPhaseB: func(_ context.Context, _ *config.ClusterSpec, k3sBin, k3sSHA, helmBin, helmSHA string) error {
+			h.phaseBCalled = true
+			h.phaseBK3sBin = k3sBin
+			h.phaseBK3sSHA = k3sSHA
+			h.phaseBHelmBin = helmBin
+			h.phaseBHelmSHA = helmSHA
+			return h.phaseBErr
 		},
 		reconcileClosedPF: func(_ context.Context) error {
 			h.reconcileHit = true
@@ -815,8 +841,12 @@ func TestWiringHelpers(t *testing.T) {
 		assert.Equal(t, vm.DefaultStateDir, d.vmPaths.StateDir)
 		assert.NotNil(t, d.newVM(nil, nil, d.pfReady))
 		assert.NotNil(t, d.newTransport())
-		assert.NotNil(t, d.newVerifier())
-		assert.NotNil(t, d.newPFSup(15*time.Second))
+		assert.NotNil(t, d.newVerifier(""))
+		pfSup := d.newPFSup(15 * time.Second)
+		assert.NotNil(t, pfSup)
+		typedPF, ok := pfSup.(*transport.PFSupervisor)
+		require.True(t, ok)
+		assert.NotNil(t, typedPF.K8sHook)
 		assert.NotNil(t, d.newWGSup())
 		ch, stop := d.signalChannel()
 		assert.NotNil(t, ch)
@@ -1079,7 +1109,7 @@ func TestWiringHelpers(t *testing.T) {
 		_, err := buildPhaseAInputs(&spec, phaseAKeyMaterial{
 			GuestWGPrivateKey: "bad",
 			HostWGPublicKey:   "bad",
-		})
+		}, false, "")
 		require.ErrorContains(t, err, "render guest transport bundle")
 	})
 

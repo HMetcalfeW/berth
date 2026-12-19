@@ -1,4 +1,5 @@
-// Package verify implements WP1.1 host, VM, and transport acceptance verification gates.
+// Package verify implements WP1.1 host, VM, transport, and WP1.2 cluster,
+// security, and PKI acceptance verification gates.
 package verify
 
 import (
@@ -117,5 +118,14 @@ func failResult(id, name string, err error) CheckResult {
 		Name:   name,
 		Status: StatusFail,
 		Error:  err.Error(),
+	}
+}
+
+func skipResult(id, name, details string) CheckResult {
+	return CheckResult{
+		ID:      id,
+		Name:    name,
+		Status:  StatusSkip,
+		Details: details,
 	}
 }

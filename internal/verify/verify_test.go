@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"berth.io/berth/internal/config"
+	"berth.io/berth/internal/distro"
 	"berth.io/berth/internal/transport"
 	"berth.io/berth/internal/verify"
 	"berth.io/berth/internal/vm"
@@ -84,35 +85,49 @@ type verifyFixture struct {
 	guestPub       string
 	peerPub        string
 
-	psOut            string
-	psErr            error
-	launchctlOut     map[string]string
-	launchctlErr     map[string]error
-	wgShowHostOut    string
-	wgShowHostErr    error
-	wgPubkeyOut      string
-	pfInfoOut        string
-	pfRootFilterOut  string
-	pfRootNatOut     string
-	pfAnchorSrOut    string
-	pfAnchorSnOut    string
-	pfAnchorSnErr    error
-	sysctlForwardOut string
-	sysctlForwardErr error
-	guestNFTOut      string
-	guestNFTErr      error
-	guestSSOut       string
-	guestSSErr       error
-	guestWGDumpOut   string
-	guestWGDumpErr   error
-	guestUnitsOut    string
-	guestUnitsErr    error
-	guestMaintOut    string
-	guestMaintErr    error
-	guestSysctlOut   string
-	guestSysctlErr   error
-	guestEth0MACOut  string
-	guestEth0MACErr  error
+	psOut             string
+	psErr             error
+	launchctlOut      map[string]string
+	launchctlErr      map[string]error
+	wgShowHostOut     string
+	wgShowHostErr     error
+	wgPubkeyOut       string
+	pfInfoOut         string
+	pfRootFilterOut   string
+	pfRootNatOut      string
+	pfAnchorSrOut     string
+	pfAnchorSnOut     string
+	pfAnchorSnErr     error
+	sysctlForwardOut  string
+	sysctlForwardErr  error
+	guestNFTOut       string
+	guestNFTErr       error
+	guestSSOut        string
+	guestSSErr        error
+	guestWGDumpOut    string
+	guestWGDumpErr    error
+	guestUnitsOut     string
+	guestUnitsErr     error
+	guestMaintOut     string
+	guestMaintErr     error
+	guestSysctlOut    string
+	guestSysctlErr    error
+	guestEth0MACOut   string
+	guestEth0MACErr   error
+	guestDiagOut      string
+	guestDiagErr      error
+	guestKubeconfOut  string
+	guestKubeconfErr  error
+	guestAuditDirOut  string
+	guestAuditLogOut  string
+	guestK3sCfgOut    string
+	guestAuditPolOut  string
+	guestPSACfgOut    string
+	guestSecretboxOut string
+	guestK3sCheckErr  error
+	guestDNSProbeErr  error
+
+	k8s *fakeK8sApplier
 }
 
 func newPassingFixture(t *testing.T) *verifyFixture {
@@ -199,8 +214,7 @@ func newPassingFixture(t *testing.T) *verifyFixture {
 	require.NoError(t, err)
 
 	nftOut := realisticGuestNFTList()
-
-	return &verifyFixture{
+	fx := &verifyFixture{
 		vmPaths:        vmPaths,
 		transportPaths: tPaths,
 		spec:           &spec,
@@ -231,6 +245,7 @@ func newPassingFixture(t *testing.T) *verifyFixture {
 		guestSSOut: strings.Join([]string{
 			"State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process",
 			`LISTEN 0      128    10.99.0.1:22       0.0.0.0:*         users:(("sshd",pid=912,fd=3))`,
+			`LISTEN 0      4096   10.99.0.1:6443     0.0.0.0:*         users:(("k3s-server",pid=1100,fd=12))`,
 		}, "\n") + "\n",
 		guestWGDumpOut: fmt.Sprintf("(hidden)\t%s\t51820\toff\n%s\t(none)\t192.168.64.1:54321\t10.99.0.254/32\t1700000100\t512\t512\toff\n",
 			guestPub, hostPub),
@@ -272,6 +287,8 @@ func newPassingFixture(t *testing.T) *verifyFixture {
 		}, "\n") + "\n",
 		guestEth0MACOut: "52:54:00:0a:0b:0c\n",
 	}
+	populateClusterFixture(t, fx)
+	return fx
 }
 
 // realisticGuestNFTList mirrors actual Linux `nft -u list table inet berth` output,
@@ -359,7 +376,9 @@ func writeFileWithMode(t *testing.T, path string, data []byte, mode os.FileMode)
 
 func (f *verifyFixture) verifier() *verify.Verifier {
 	runner := &fakeCmdRunner{handler: f.handleCmd}
-	return verify.NewVerifier(f.vmPaths, f.transportPaths, runner, nil)
+	v := verify.NewVerifier(f.vmPaths, f.transportPaths, runner, nil)
+	v.K8sClient = f.k8s
+	return v
 }
 
 func (f *verifyFixture) handleCmd(spec transport.CmdSpec) (transport.CmdResult, error) {
@@ -433,25 +452,68 @@ func (f *verifyFixture) handleSSH(args []string) (transport.CmdResult, error) {
 		return transport.CmdResult{Stdout: []byte(f.guestSysctlOut)}, f.guestSysctlErr
 	case remote == "cat /sys/class/net/eth0/address":
 		return transport.CmdResult{Stdout: []byte(f.guestEth0MACOut)}, f.guestEth0MACErr
+	case remote == "sudo -n /usr/local/libexec/berth-maint diag":
+		return transport.CmdResult{Stdout: []byte(f.guestDiagOut)}, f.guestDiagErr
+	case remote == "sudo -n /usr/local/libexec/berth-maint k3s-config-check":
+		if f.guestK3sCheckErr != nil {
+			return transport.CmdResult{}, f.guestK3sCheckErr
+		}
+		return transport.CmdResult{Stdout: []byte(f.renderK3sConfigCheck())}, nil
+	case remote == "sudo -n "+distro.KubeconfigScriptPath:
+		return transport.CmdResult{Stdout: []byte(f.guestKubeconfOut)}, f.guestKubeconfErr
+	case remote == "sudo -n /usr/local/libexec/berth-maint dns-probe":
+		return transport.CmdResult{}, f.guestDNSProbeErr
 	default:
 		return transport.CmdResult{}, fmt.Errorf("unexpected ssh remote command %q", remote)
 	}
 }
 
+func (f *verifyFixture) renderK3sConfigCheck() string {
+	var b strings.Builder
+	writeSection := func(name, content string) {
+		b.WriteString("=== ")
+		b.WriteString(name)
+		b.WriteString(" ===\n")
+		b.WriteString(content)
+		if content != "" && !strings.HasSuffix(content, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	writeSection("k3s-config", f.guestK3sCfgOut)
+	writeSection("audit-policy", f.guestAuditPolOut)
+	writeSection("psa-config", f.guestPSACfgOut)
+	writeSection("audit-dir-stat", f.guestAuditDirOut)
+	writeSection("audit-log-stat", f.guestAuditLogOut)
+	writeSection("state-db-secretbox", f.guestSecretboxOut)
+	return b.String()
+}
+
 func TestResolveSuite(t *testing.T) {
+	allWant := []string{
+		"V-H0", "V-H1", "V-H2",
+		"V-N1", "V-N1c", "V-N1d", "V-N5",
+		"V-B-K8S", "V-N3", "V-B-PERIM", "V-S10",
+		"V-B-FQDN", "V-B-ATREST", "V-B-ADM", "V-B-PKI",
+	}
+	clusterWant := []string{
+		"V-B-K8S", "V-N3", "V-B-PERIM", "V-S10",
+		"V-B-FQDN", "V-B-ATREST", "V-B-ADM", "V-B-PKI",
+	}
 	tests := []struct {
 		name      string
 		suite     string
 		wantGates []string
 		wantErr   bool
 	}{
-		{name: "default empty", suite: "", wantGates: []string{"V-H0", "V-H1", "V-H2", "V-N1", "V-N1c", "V-N1d", "V-N5"}},
-		{name: "all", suite: "all", wantGates: []string{"V-H0", "V-H1", "V-H2", "V-N1", "V-N1c", "V-N1d", "V-N5"}},
+		{name: "default empty", suite: "", wantGates: allWant},
+		{name: "all", suite: "all", wantGates: allWant},
 		{name: "host", suite: "host", wantGates: []string{"V-H0", "V-H1", "V-H2"}},
 		{name: "transport", suite: "transport", wantGates: []string{"V-N1", "V-N1c", "V-N1d", "V-N5"}},
+		{name: "cluster", suite: "cluster", wantGates: clusterWant},
 		{name: "single gate V-H0", suite: "V-H0", wantGates: []string{"V-H0"}},
 		{name: "single gate V-N1d", suite: "V-N1d", wantGates: []string{"V-N1d"}},
-		{name: "unknown WP1.2 gate rejected", suite: "V-B-K8S", wantErr: true},
+		{name: "single gate V-B-K8S", suite: "V-B-K8S", wantGates: []string{"V-B-K8S"}},
+		{name: "single gate V-B-PKI", suite: "V-B-PKI", wantGates: []string{"V-B-PKI"}},
 		{name: "unknown suite rejected", suite: "bogus", wantErr: true},
 	}
 
@@ -475,10 +537,10 @@ func TestVerifierRunAllAndSubsets(t *testing.T) {
 	allRep, err := v.Run(context.Background(), verify.SuiteAll)
 	require.NoError(t, err)
 	assert.True(t, allRep.AllPassed())
-	assert.Equal(t, 7, allRep.Passed)
+	assert.Equal(t, 15, allRep.Passed)
 	assert.Equal(t, 0, allRep.Failed)
 	assert.Equal(t, 0, allRep.Skipped)
-	assert.Len(t, allRep.Results, 7)
+	assert.Len(t, allRep.Results, 15)
 
 	hostRep, err := v.Run(context.Background(), verify.SuiteHost)
 	require.NoError(t, err)
@@ -489,6 +551,11 @@ func TestVerifierRunAllAndSubsets(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, trRep.AllPassed())
 	assert.Equal(t, 4, trRep.Passed)
+
+	clusterRep, err := v.Run(context.Background(), verify.SuiteCluster)
+	require.NoError(t, err)
+	assert.True(t, clusterRep.AllPassed())
+	assert.Equal(t, 8, clusterRep.Passed)
 
 	emptyRep, err := v.Run(context.Background(), "")
 	require.NoError(t, err)

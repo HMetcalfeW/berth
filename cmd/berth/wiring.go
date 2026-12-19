@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,13 +21,26 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"berth.io/berth/internal/cni"
 	"berth.io/berth/internal/config"
+	"berth.io/berth/internal/distro"
+	"berth.io/berth/internal/security"
 	"berth.io/berth/internal/transport"
 	"berth.io/berth/internal/verify"
 	"berth.io/berth/internal/vm"
 )
 
-const sshKeygenBin = "/usr/bin/ssh-keygen"
+const (
+	sshKeygenBin            = "/usr/bin/ssh-keygen"
+	defaultHelmBin          = "/opt/homebrew/bin/helm"
+	defaultCiliumChartRef   = "oci://quay.io/cilium/charts/cilium"
+	defaultK8sWaitTimeout   = 2 * time.Minute
+	defaultLeaseWaitTimeout = 2 * time.Minute
+	defaultLeasePollPeriod  = 2 * time.Second
+	k8sCertRefreshLeadTime  = 5 * time.Minute
+	maxHelmManifestBytes    = 8 << 20
+	maxLeaseFileBytes       = 1 << 20
+)
 
 type closingDaemon struct {
 	inner  daemonRunner
@@ -79,15 +95,22 @@ func defaultDepsWith(
 		newTransport: func() transportService {
 			return transport.NewController(transportPaths, cmdRunner, logger)
 		},
-		newVerifier: func() verifyService {
-			return verify.NewVerifier(vmPaths, transportPaths, cmdRunner, logger)
+		newVerifier: func(pkiDir string) verifyService {
+			v := verify.NewVerifier(vmPaths, transportPaths, cmdRunner, logger)
+			v.PKIDir = pkiDir
+			return v
 		},
 		newVMSup: func(spec *config.ClusterSpec, sigCh <-chan os.Signal) (daemonRunner, error) {
 			return buildVMSupervisor(vmPaths, spec, sigCh, lookupID, pfReady, logger)
 		},
 		newPFSup: func(tick time.Duration) daemonRunner {
-			// WP1.1 passes nil K8sHook; PFSupervisor treats absent k8s-api-ca.pem as a benign wait.
-			sup := transport.NewPFSupervisor(transportPaths, cmdRunner, logger, nil)
+			k8sHook := &pfK8sHook{
+				paths:       transportPaths,
+				runner:      cmdRunner,
+				logger:      logger,
+				waitTimeout: defaultK8sWaitTimeout,
+			}
+			sup := transport.NewPFSupervisor(transportPaths, cmdRunner, logger, k8sHook)
 			if tick > 0 {
 				sup.TickInterval = tick
 			}
@@ -102,8 +125,14 @@ func defaultDepsWith(
 		commitGuestKeys: func(spec *config.ClusterSpec, keys phaseAKeyMaterial) error {
 			return commitPhaseAGuestKeys(vmPaths, transportPaths, spec, keys, defaultRootChown())
 		},
+		verifyK3sBin:  verifyRegularFileSHA256,
+		verifyHelmBin: verifyHelmBinary,
+		runPhaseB: func(ctx context.Context, spec *config.ClusterSpec, k3sBin, k3sSHA256, helmBin, helmSHA256 string) error {
+			return runPhaseBBootstrap(ctx, transportPaths, cmdRunner, logger, spec, k3sBin, k3sSHA256, helmBin, helmSHA256)
+		},
 		notifyContext: signal.NotifyContext,
 		signalChannel: defaultSignalChannel,
+		now:           time.Now,
 	}
 }
 
@@ -439,7 +468,10 @@ func openAppendLogNoFollow(path string) (*os.File, error) {
 }
 
 func readRegularNoFollow(path string) ([]byte, error) {
-	const maxKeyBytes = 64 * 1024
+	return readRegularNoFollowWithLimit(path, 64*1024)
+}
+
+func readRegularNoFollowWithLimit(path string, maxBytes int64) ([]byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -457,12 +489,498 @@ func readRegularNoFollow(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%q must be a regular file", path)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxKeyBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxKeyBytes {
-		return nil, fmt.Errorf("%q exceeds %d bytes", path, maxKeyBytes)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%q exceeds %d bytes", path, maxBytes)
 	}
 	return data, nil
+}
+
+func verifyRegularFileSHA256(path, expectedSHA string) error {
+	if err := validateCleanAbsPath("k3s binary", path); err != nil {
+		return err
+	}
+	if !isLowerHex64(expectedSHA) {
+		return errors.New("expected SHA-256 must be 64 lowercase hex characters")
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open %q: %w", path, err)
+	}
+	if fd < 0 {
+		return fmt.Errorf("open %q: invalid file descriptor", path)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q must be a regular file", path)
+	}
+	if info.Size() <= 0 {
+		return fmt.Errorf("%q must not be empty", path)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("hash %q: %w", path, err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != expectedSHA {
+		return fmt.Errorf("SHA-256 mismatch for %q: got %s, want %s", path, got, expectedSHA)
+	}
+	return nil
+}
+
+func verifyHelmBinary(path, expectedSHA256 string) error {
+	_, err := resolveAndVerifyHelmBinary(path, expectedSHA256, os.Geteuid())
+	return err
+}
+
+func resolveAndVerifyHelmBinary(path, expectedSHA256 string, euid int) (string, error) {
+	if err := validateCleanAbsPath("helm binary", path); err != nil {
+		return "", err
+	}
+	if expectedSHA256 != "" && !isLowerHex64(expectedSHA256) {
+		return "", errors.New("helm SHA-256 must be 64 lowercase hex characters")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve helm binary %q: %w", path, err)
+	}
+	if err := validateCleanAbsPath("resolved helm binary", resolved); err != nil {
+		return "", err
+	}
+	fd, err := unix.Open(resolved, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return "", fmt.Errorf("open helm binary %q: %w", resolved, err)
+	}
+	if fd < 0 {
+		return "", fmt.Errorf("open helm binary %q: invalid file descriptor", resolved)
+	}
+	f := os.NewFile(uintptr(fd), resolved)
+	defer func() { _ = f.Close() }()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return "", fmt.Errorf("fstat helm binary %q: %w", resolved, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "", fmt.Errorf("helm binary %q must be a regular file", resolved)
+	}
+	if st.Mode&0o111 == 0 {
+		return "", fmt.Errorf("helm binary %q must be executable", resolved)
+	}
+	if st.Mode&0o022 != 0 {
+		return "", fmt.Errorf("helm binary %q must not be group- or world-writable (mode %04o)", resolved, st.Mode&0o7777)
+	}
+	if expectedSHA256 != "" {
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return "", fmt.Errorf("hash helm binary %q: %w", resolved, err)
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if got != expectedSHA256 {
+			return "", fmt.Errorf("helm binary %q SHA-256 mismatch: got %s, want %s", resolved, got, expectedSHA256)
+		}
+	} else if euid == 0 && st.Uid != 0 {
+		return "", fmt.Errorf("helm binary %q is owned by uid %d (not root); pass --helm-sha256 to pin a non-root binary under root", resolved, st.Uid)
+	}
+	return resolved, nil
+}
+
+// Compile-time interface assertions for Phase B and live pf-exec reconciliation adapters.
+var (
+	_ cni.K8sApplier          = (*k8sLeaseApplier)(nil)
+	_ transport.K8sReconciler = (*pfK8sHook)(nil)
+	_ distro.ManifestProvider = (*phaseBManifestProvider)(nil)
+)
+
+// k8sLeaseApplier adapts berth's pinned stdlib mTLS distro.K8sClient to cni.K8sApplier,
+// minting ephemeral <=8h berth-operator credentials on demand over hardened SSH.
+type k8sLeaseApplier struct {
+	spec        *config.ClusterSpec
+	ssh         distro.GuestSSH
+	newClient   distro.K8sClientFactory
+	waitTimeout time.Duration
+	now         func() time.Time
+
+	client       distro.K8sApplier
+	caDigest     [32]byte
+	certNotAfter time.Time
+	hasClient    bool
+}
+
+func newK8sLeaseApplier(
+	spec *config.ClusterSpec,
+	ssh distro.GuestSSH,
+	factory distro.K8sClientFactory,
+	waitTimeout time.Duration,
+) *k8sLeaseApplier {
+	if waitTimeout <= 0 {
+		waitTimeout = defaultK8sWaitTimeout
+	}
+	return &k8sLeaseApplier{
+		spec:        spec,
+		ssh:         ssh,
+		newClient:   factory,
+		waitTimeout: waitTimeout,
+		now:         time.Now,
+	}
+}
+
+func (a *k8sLeaseApplier) nowTime() time.Time {
+	if a != nil && a.now != nil {
+		return a.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (a *k8sLeaseApplier) certNeedsRefresh() bool {
+	if a.certNotAfter.IsZero() {
+		return false
+	}
+	return !a.nowTime().Add(k8sCertRefreshLeadTime).Before(a.certNotAfter)
+}
+
+func (a *k8sLeaseApplier) ensureClient(ctx context.Context, caPEM []byte) (distro.K8sApplier, error) {
+	if a == nil || a.spec == nil || a.ssh == nil {
+		return nil, errors.New("k8s lease applier is not initialized")
+	}
+	if len(bytes.TrimSpace(caPEM)) == 0 {
+		return nil, errors.New("k8s API CA PEM must not be empty")
+	}
+	digest := sha256.Sum256(caPEM)
+	if a.hasClient && a.caDigest == digest && a.client != nil && !a.certNeedsRefresh() {
+		return a.client, nil
+	}
+	a.close()
+
+	res, err := a.ssh.Run(ctx, nil, "sudo", "-n", distro.KubeconfigScriptPath)
+	if err != nil {
+		return nil, fmt.Errorf("mint operator kubeconfig: %w", err)
+	}
+	factory := a.newClient
+	if factory == nil {
+		factory = func(s *config.ClusterSpec, ca, kc []byte) (distro.K8sApplier, error) {
+			return distro.NewK8sClient(s, ca, kc)
+		}
+	}
+	client, err := factory(a.spec, caPEM, res.Stdout)
+	if err != nil {
+		return nil, fmt.Errorf("build pinned Kubernetes client: %w", err)
+	}
+	var certNotAfter time.Time
+	if provider, ok := client.(interface{ ClientCertNotAfter() time.Time }); ok {
+		certNotAfter = provider.ClientCertNotAfter()
+	}
+	a.client = client
+	a.caDigest = digest
+	a.certNotAfter = certNotAfter
+	a.hasClient = true
+	return client, nil
+}
+
+func (a *k8sLeaseApplier) close() {
+	if a == nil || a.client == nil {
+		return
+	}
+	if closer, ok := a.client.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+	a.client = nil
+	a.certNotAfter = time.Time{}
+	a.hasClient = false
+}
+
+func (a *k8sLeaseApplier) ApplyManifest(ctx context.Context, caPEM, manifestYAML []byte) error {
+	client, err := a.ensureClient(ctx, caPEM)
+	if err != nil {
+		return err
+	}
+	return client.ApplyManifest(ctx, manifestYAML)
+}
+
+func (a *k8sLeaseApplier) PatchConfigMap(ctx context.Context, caPEM []byte, namespace, name string, data map[string]string) error {
+	client, err := a.ensureClient(ctx, caPEM)
+	if err != nil {
+		return err
+	}
+	return client.PatchConfigMapData(ctx, namespace, name, data)
+}
+
+func (a *k8sLeaseApplier) PatchDeploymentAnnotation(ctx context.Context, caPEM []byte, namespace, name, key, value string) error {
+	client, err := a.ensureClient(ctx, caPEM)
+	if err != nil {
+		return err
+	}
+	return client.PatchDeploymentPodAnnotation(ctx, namespace, name, key, value)
+}
+
+func (a *k8sLeaseApplier) WaitDeploymentReady(ctx context.Context, caPEM []byte, namespace, name string) error {
+	client, err := a.ensureClient(ctx, caPEM)
+	if err != nil {
+		return err
+	}
+	return client.WaitDeploymentReady(ctx, namespace, name, a.waitTimeout)
+}
+
+// pfK8sHook bridges PFSupervisor's live ClusterSpec reloads into cni.Reconciler.
+type pfK8sHook struct {
+	paths       transport.Paths
+	runner      transport.CmdRunner
+	newClient   distro.K8sClientFactory
+	logger      *slog.Logger
+	waitTimeout time.Duration
+}
+
+func (h *pfK8sHook) ReconcileLease(ctx context.Context, spec *config.ClusterSpec, lease transport.LeaseTuple, caPEM []byte) error {
+	if spec == nil {
+		return errors.New("cluster spec must not be nil")
+	}
+	guestVPN, err := spec.GuestVPNIP()
+	if err != nil {
+		return fmt.Errorf("resolve guest VPN IP: %w", err)
+	}
+	sshClient, err := transport.NewSSHClient(h.paths, guestVPN, h.runner)
+	if err != nil {
+		return fmt.Errorf("build guest SSH client: %w", err)
+	}
+	prober, err := cni.NewSSHDNSProber(sshClient)
+	if err != nil {
+		return err
+	}
+	applier := newK8sLeaseApplier(spec, sshClient, h.newClient, h.waitTimeout)
+	defer applier.close()
+
+	rec, err := cni.NewReconciler(applier, prober, h.logger)
+	if err != nil {
+		return err
+	}
+	return rec.ReconcileLease(ctx, spec, lease, caPEM)
+}
+
+type ciliumTemplateFunc func(ctx context.Context, ciliumVersion string, valuesYAML []byte) ([]byte, error)
+
+type phaseBManifestProvider struct {
+	runner         transport.CmdRunner
+	helmBin        string
+	helmSHA256     string
+	ciliumChartRef string
+	verifyHelm     func(path, expectedSHA256 string) (string, error)
+	renderCilium   ciliumTemplateFunc
+}
+
+func newPhaseBManifestProvider(runner transport.CmdRunner, helmBin, helmSHA256 string) *phaseBManifestProvider {
+	if helmBin == "" {
+		helmBin = defaultHelmBin
+	}
+	return &phaseBManifestProvider{
+		runner:         runner,
+		helmBin:        helmBin,
+		helmSHA256:     helmSHA256,
+		ciliumChartRef: defaultCiliumChartRef,
+		verifyHelm: func(p, sha string) (string, error) {
+			return resolveAndVerifyHelmBinary(p, sha, os.Geteuid())
+		},
+	}
+}
+
+func (p *phaseBManifestProvider) RenderCilium(ctx context.Context, spec *config.ClusterSpec) ([]byte, error) {
+	valuesYAML, err := cni.RenderCiliumValues(spec)
+	if err != nil {
+		return nil, err
+	}
+	if p.renderCilium != nil {
+		return p.renderCilium(ctx, spec.Kubernetes.Versions.Cilium, valuesYAML)
+	}
+	return p.runHelmTemplate(ctx, spec.Kubernetes.Versions.Cilium, spec.Kubernetes.Versions.K3s, valuesYAML)
+}
+
+func extractKubeSemver(k3sVersion string) (string, error) {
+	s := strings.TrimSpace(k3sVersion)
+	s = strings.TrimPrefix(s, "v")
+	if plus := strings.IndexByte(s, '+'); plus >= 0 {
+		s = s[:plus]
+	}
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("invalid k3s version %q for helm --kube-version", k3sVersion)
+	}
+	return s, nil
+}
+
+func (p *phaseBManifestProvider) runHelmTemplate(ctx context.Context, ciliumVersion, k3sVersion string, valuesYAML []byte) ([]byte, error) {
+	runner := p.runner
+	if runner == nil {
+		runner = transport.OSCmdRunner{}
+	}
+	helmBin := p.helmBin
+	if helmBin == "" {
+		helmBin = defaultHelmBin
+	}
+	if err := validateCleanAbsPath("helm binary", helmBin); err != nil {
+		return nil, err
+	}
+	verifyFn := p.verifyHelm
+	if verifyFn == nil {
+		verifyFn = func(path, sha string) (string, error) {
+			return resolveAndVerifyHelmBinary(path, sha, os.Geteuid())
+		}
+	}
+	resolvedHelm, err := verifyFn(helmBin, p.helmSHA256)
+	if err != nil {
+		return nil, err
+	}
+	kubeVer, err := extractKubeSemver(k3sVersion)
+	if err != nil {
+		return nil, err
+	}
+	chartRef := p.ciliumChartRef
+	if chartRef == "" {
+		chartRef = defaultCiliumChartRef
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(ciliumVersion), "v")
+	res, err := runner.Run(ctx, transport.CmdSpec{
+		Name: resolvedHelm,
+		Args: []string{
+			"template", "cilium", chartRef,
+			"--version", ver,
+			"--kube-version", kubeVer,
+			"--namespace", cni.KubeSystemNamespace,
+			"--values", "-",
+		},
+		Stdin:          bytes.NewReader(valuesYAML),
+		MaxOutputBytes: maxHelmManifestBytes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("render Cilium Helm chart %s (%s): %w", chartRef, ver, err)
+	}
+	if len(bytes.TrimSpace(res.Stdout)) == 0 {
+		return nil, errors.New("helm template produced empty Cilium manifest output")
+	}
+	return res.Stdout, nil
+}
+
+func (p *phaseBManifestProvider) RenderPolicies(_ context.Context, spec *config.ClusterSpec, lease transport.LeaseTuple) ([]byte, error) {
+	return cni.RenderAllPolicies(spec, lease)
+}
+
+func (p *phaseBManifestProvider) RenderAdmission(_ context.Context, spec *config.ClusterSpec) ([]byte, error) {
+	expYAML, err := security.RenderServiceExposureVAP(spec)
+	if err != nil {
+		return nil, err
+	}
+	lockYAML, err := security.RenderPolicyLockVAP(spec)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(strings.TrimSpace(expYAML) + "\n---\n" + strings.TrimSpace(lockYAML) + "\n"), nil
+}
+
+func runPhaseBBootstrap(
+	ctx context.Context,
+	tPaths transport.Paths,
+	cmdRunner transport.CmdRunner,
+	logger *slog.Logger,
+	spec *config.ClusterSpec,
+	k3sBin, k3sSHA256, helmBin, helmSHA256 string,
+) error {
+	lease, err := waitLiveLeaseTuple(ctx, tPaths, cmdRunner, spec, defaultLeaseWaitTimeout, defaultLeasePollPeriod)
+	if err != nil {
+		return fmt.Errorf("resolve live vmnet lease for Phase B: %w", err)
+	}
+	guestVPN, err := spec.GuestVPNIP()
+	if err != nil {
+		return err
+	}
+	sshClient, err := transport.NewSSHClient(tPaths, guestVPN, cmdRunner)
+	if err != nil {
+		return fmt.Errorf("build guest SSH client for Phase B: %w", err)
+	}
+	ops := transport.NewController(tPaths, cmdRunner, logger)
+	provider := newPhaseBManifestProvider(cmdRunner, helmBin, helmSHA256)
+	return distro.BootstrapPhaseB(ctx, spec, distro.PhaseBOptions{
+		K3sBinaryPath:   k3sBin,
+		K3sBinarySHA256: k3sSHA256,
+		K8sAPICAPath:    tPaths.K8sAPICA,
+		Lease:           lease,
+	}, distro.PhaseBDeps{
+		SSH:       sshClient,
+		Ops:       ops,
+		Manifests: provider,
+		Logger:    logger,
+	})
+}
+
+func waitLiveLeaseTuple(
+	ctx context.Context,
+	tPaths transport.Paths,
+	runner transport.CmdRunner,
+	spec *config.ClusterSpec,
+	timeout, pollInterval time.Duration,
+) (transport.LeaseTuple, error) {
+	if timeout <= 0 {
+		timeout = defaultLeaseWaitTimeout
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultLeasePollPeriod
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var lastErr error
+	for {
+		lease, err := lookupLiveLeaseTuple(waitCtx, tPaths, runner, spec)
+		if err == nil && lease.IsComplete() {
+			return lease, nil
+		}
+		lastErr = err
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			if lastErr != nil {
+				return transport.LeaseTuple{}, fmt.Errorf("timed out waiting for vmnet lease: %w (last error: %w)", waitCtx.Err(), lastErr)
+			}
+			return transport.LeaseTuple{}, fmt.Errorf("timed out waiting for vmnet lease: %w", waitCtx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+func lookupLiveLeaseTuple(
+	ctx context.Context,
+	tPaths transport.Paths,
+	runner transport.CmdRunner,
+	spec *config.ClusterSpec,
+) (transport.LeaseTuple, error) {
+	bridge, err := transport.InspectBridge100(ctx, runner, tPaths.IfconfigBin)
+	if err != nil {
+		return transport.LeaseTuple{}, err
+	}
+	leaseData, err := readRegularNoFollowWithLimit(tPaths.DHCPDLeases, maxLeaseFileBytes)
+	if err != nil {
+		return transport.LeaseTuple{}, fmt.Errorf("read %q: %w", tPaths.DHCPDLeases, err)
+	}
+	leases, err := transport.ParseDHCPDLeases(bytes.NewReader(leaseData))
+	if err != nil {
+		return transport.LeaseTuple{}, err
+	}
+	vmLease, found, err := transport.ResolveVMLease(leases, spec.VM.MACAddress, bridge.Subnet)
+	if err != nil {
+		return transport.LeaseTuple{}, err
+	}
+	if !found {
+		return transport.LeaseTuple{}, errors.New("no matching VM DHCP lease in live bridge100 subnet yet")
+	}
+	return transport.LeaseTuple{
+		BridgeSubnet: bridge.Subnet,
+		VMNetGateway: bridge.Gateway,
+		VMIP:         vmLease.IP,
+	}, nil
 }

@@ -8,10 +8,14 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"berth.io/berth/internal/config"
+	"berth.io/berth/internal/distro"
+	"berth.io/berth/internal/security"
 	"berth.io/berth/internal/transport"
 	"berth.io/berth/internal/verify"
 	"berth.io/berth/internal/vm"
@@ -58,16 +62,20 @@ type deps struct {
 	logger            *slog.Logger
 	newVM             func(closeIngress vm.CloseIngressFunc, reconcileClosedPF vm.ReconcileClosedPFFunc, pfReady vm.PFReadyFunc) vmService
 	newTransport      func() transportService
-	newVerifier       func() verifyService
+	newVerifier       func(pkiDir string) verifyService
 	newVMSup          func(spec *config.ClusterSpec, sigCh <-chan os.Signal) (daemonRunner, error)
 	newPFSup          func(tick time.Duration) daemonRunner
 	newWGSup          func() daemonRunner
 	ensureKeys        func(ctx context.Context) (phaseAKeyMaterial, error)
 	commitGuestKeys   func(spec *config.ClusterSpec, keys phaseAKeyMaterial) error
+	verifyK3sBin      func(path, expectedSHA string) error
+	verifyHelmBin     func(path, expectedSHA string) error
+	runPhaseB         func(ctx context.Context, spec *config.ClusterSpec, k3sBin, k3sSHA256, helmBin, helmSHA256 string) error
 	reconcileClosedPF vm.ReconcileClosedPFFunc
 	pfReady           vm.PFReadyFunc
 	notifyContext     func(parent context.Context, signals ...os.Signal) (context.Context, context.CancelFunc)
 	signalChannel     func() (<-chan os.Signal, func())
+	now               func() time.Time
 }
 
 const usageText = `berth - standalone single-node Apple Silicon Kubernetes VM kit
@@ -77,7 +85,7 @@ Usage:
 
 Commands:
   version                                 Print build version
-  up         --spec <path> (--image <raw> | --tarball <tar>) --image-sha256 <64-hex> [--phase-a-timeout <dur>] [--skip-user-provision]
+  up         --spec <path> (--image <raw> | --tarball <tar>) --image-sha256 <64-hex> [--k3s-bin <path> --k3s-sha256 <64-hex>] [--helm-bin <path>] [--helm-sha256 <64-hex>] [--skip-phase-b] [--phase-a-timeout <dur>] [--skip-user-provision]
   vm-exec                                 Run io.berth.vm LaunchDaemon supervisor
   pf-exec    [--tick <dur>]               Run io.berth.pf LaunchDaemon supervisor
   wg-exec                                 Run io.berth.wg LaunchDaemon supervisor
@@ -88,7 +96,8 @@ Commands:
   ingress    open | close                 Open or close external WireGuard ingress (zero-arg)
   maint      open --mode pull|apt [--ttl <sec>] | close
   image      import <tarball> <tag> | pre-pull <@sha256-ref> | retag <tag> <@sha256> | reclaim
-  verify     [--suite all|host|transport|<V-ID>] [--json]
+  pki        init [--force] | issue | inspect | verify
+  verify     [--suite all|host|transport|cluster|<V-ID>] [--pki-dir <dir>] [--json]
   help                                    Show this help message
 `
 
@@ -141,6 +150,8 @@ func dispatch(ctx context.Context, cmd string, args []string, stdout io.Writer, 
 		return runMaint(ctx, args, d)
 	case "image":
 		return runImage(ctx, args, d)
+	case "pki":
+		return runPKI(args, stdout, d)
 	default:
 		return fmt.Errorf("unknown command %q (run 'berth help' for usage)", cmd)
 	}
@@ -161,23 +172,45 @@ func runUp(ctx context.Context, args []string, d deps) error {
 	imagePath := fs.String("image", "", "path to raw Ubuntu ARM64 cloud image")
 	tarballPath := fs.String("tarball", "", "path to Ubuntu ARM64 release tarball")
 	imageSHA256 := fs.String("image-sha256", "", "required 64-hex SHA-256 digest of source image or tarball")
+	k3sBin := fs.String("k3s-bin", "", "optional path to SHA-256-verified k3s-arm64 binary for Phase B")
+	k3sSHA256 := fs.String("k3s-sha256", "", "required 64-hex SHA-256 digest of --k3s-bin")
+	helmBin := fs.String("helm-bin", defaultHelmBin, "clean absolute path to helm binary for Phase B Cilium rendering")
+	helmSHA256 := fs.String("helm-sha256", "", "optional 64-hex SHA-256 digest of --helm-bin (required under root for non-root-owned binaries)")
+	skipPhaseB := fs.Bool("skip-phase-b", false, "skip Phase B k3s/Cilium/admission bootstrap")
 	phaseATimeout := fs.Duration("phase-a-timeout", 0, "hard deadline for Phase A first-boot prep")
 	skipUserProvision := fs.Bool("skip-user-provision", false, "skip dscl provisioning of _berth service account")
 	if err := parseFlagsNoTrailing(fs, args); err != nil {
 		return err
 	}
-	if err := validateUpFlags(*specPath, *imagePath, *tarballPath, *imageSHA256, *phaseATimeout); err != nil {
+	if err := validateUpFlags(*specPath, *imagePath, *tarballPath, *imageSHA256, *k3sBin, *k3sSHA256, *helmBin, *helmSHA256, *phaseATimeout); err != nil {
 		return err
 	}
 	spec, err := config.LoadFile(*specPath)
 	if err != nil {
 		return fmt.Errorf("load cluster spec: %w", err)
 	}
+	phaseBEnabled := *k3sBin != "" && !*skipPhaseB
+	if phaseBEnabled {
+		verifyFn := d.verifyK3sBin
+		if verifyFn == nil {
+			verifyFn = verifyRegularFileSHA256
+		}
+		if err := verifyFn(*k3sBin, *k3sSHA256); err != nil {
+			return fmt.Errorf("verify --k3s-bin: %w", err)
+		}
+		verifyHelmFn := d.verifyHelmBin
+		if verifyHelmFn == nil {
+			verifyHelmFn = verifyHelmBinary
+		}
+		if err := verifyHelmFn(*helmBin, *helmSHA256); err != nil {
+			return fmt.Errorf("verify --helm-bin: %w", err)
+		}
+	}
 	keys, err := d.ensureKeys(ctx)
 	if err != nil {
 		return fmt.Errorf("prepare Phase A identity keys: %w", err)
 	}
-	phaseAInputs, err := buildPhaseAInputs(spec, keys)
+	phaseAInputs, err := buildPhaseAInputs(spec, keys, phaseBEnabled, *k3sSHA256)
 	if err != nil {
 		return err
 	}
@@ -196,11 +229,21 @@ func runUp(ctx context.Context, args []string, d deps) error {
 	if err != nil {
 		return err
 	}
-	log.Info("Phase A complete and Phase B daemons started; WP1.2 cluster bootstrap pending", "cluster", spec.Metadata.Name)
+	if !phaseBEnabled {
+		log.Info("Phase B skipped", "cluster", spec.Metadata.Name)
+		return nil
+	}
+	if d.runPhaseB == nil {
+		return errors.New("phase B bootstrap runner is not configured")
+	}
+	if err := d.runPhaseB(ctx, spec, *k3sBin, *k3sSHA256, *helmBin, *helmSHA256); err != nil {
+		return fmt.Errorf("phase B bootstrap: %w", err)
+	}
+	log.Info("Phase A and Phase B cluster bootstrap complete", "cluster", spec.Metadata.Name)
 	return nil
 }
 
-func validateUpFlags(specPath, imagePath, tarballPath, imageSHA256 string, timeout time.Duration) error {
+func validateUpFlags(specPath, imagePath, tarballPath, imageSHA256, k3sBin, k3sSHA256, helmBin, helmSHA256 string, timeout time.Duration) error {
 	if specPath == "" {
 		return errors.New("up requires --spec <path>")
 	}
@@ -210,13 +253,50 @@ func validateUpFlags(specPath, imagePath, tarballPath, imageSHA256 string, timeo
 	if imageSHA256 == "" {
 		return errors.New("up requires --image-sha256 <64-hex>")
 	}
+	if err := validateCleanAbsPath("up --helm-bin", helmBin); err != nil {
+		return err
+	}
+	if helmSHA256 != "" && !isLowerHex64(helmSHA256) {
+		return errors.New("up --helm-sha256 must be 64 lowercase hex characters")
+	}
+	if k3sSHA256 != "" && k3sBin == "" {
+		return errors.New("up --k3s-sha256 requires --k3s-bin <path>")
+	}
+	if k3sBin != "" {
+		if err := validateCleanAbsPath("up --k3s-bin", k3sBin); err != nil {
+			return err
+		}
+		if !isLowerHex64(k3sSHA256) {
+			return errors.New("up requires 64-lowercase-hex --k3s-sha256 when --k3s-bin is set")
+		}
+	}
 	if timeout < 0 {
 		return errors.New("--phase-a-timeout must not be negative")
 	}
 	return nil
 }
 
-func buildPhaseAInputs(spec *config.ClusterSpec, keys phaseAKeyMaterial) (vm.PhaseAInputs, error) {
+func validateCleanAbsPath(label, p string) error {
+	if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsAny(p, " \t\r\n") {
+		return fmt.Errorf("%s %q must be a clean absolute path", label, p)
+	}
+	return nil
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func buildPhaseAInputs(spec *config.ClusterSpec, keys phaseAKeyMaterial, includePhaseB bool, k3sSHA256 string) (vm.PhaseAInputs, error) {
 	artifacts, err := transport.RenderGuestBundle(spec, transport.GuestKeys{
 		GuestWGPrivateKey: keys.GuestWGPrivateKey,
 		HostWGPublicKey:   keys.HostWGPublicKey,
@@ -229,6 +309,15 @@ func buildPhaseAInputs(spec *config.ClusterSpec, keys phaseAKeyMaterial) (vm.Pha
 	if err != nil {
 		return vm.PhaseAInputs{}, err
 	}
+	postCmds := phaseAPostCommands()
+	if includePhaseB {
+		phaseBFiles, extraCmds, err := buildPhaseBGuestFiles(spec, k3sSHA256)
+		if err != nil {
+			return vm.PhaseAInputs{}, err
+		}
+		extraFiles = append(extraFiles, phaseBFiles...)
+		postCmds = append(postCmds, extraCmds...)
+	}
 	nonce, err := vm.GenerateNonce()
 	if err != nil {
 		return vm.PhaseAInputs{}, err
@@ -240,8 +329,53 @@ func buildPhaseAInputs(spec *config.ClusterSpec, keys phaseAKeyMaterial) (vm.Pha
 		CompletionNonce:      nonce,
 		GuestWireGuardConfig: wgConf,
 		ExtraFiles:           extraFiles,
-		PostCommands:         phaseAPostCommands(),
+		PostCommands:         postCmds,
 	}, nil
+}
+
+func buildPhaseBGuestFiles(spec *config.ClusterSpec, k3sSHA256 string) ([]vm.GuestFile, []string, error) {
+	distroFiles, err := distro.RenderDistroGuestFiles(spec, k3sSHA256)
+	if err != nil {
+		return nil, nil, fmt.Errorf("render guest distro bundle: %w", err)
+	}
+	files := make([]vm.GuestFile, 0, len(distroFiles)+2)
+	for _, art := range distroFiles {
+		files = append(files, vm.GuestFile{
+			Path:    art.Path,
+			Mode:    fmt.Sprintf("%04o", art.Mode.Perm()),
+			Content: art.Content,
+		})
+	}
+	files = append(files, vm.GuestFile{
+		Path:    security.PSAConfigPath,
+		Mode:    "0600",
+		Content: security.RenderPSAConfig(),
+	})
+	aaProfiles, err := security.RenderAppArmorProfiles(spec)
+	if err != nil {
+		return nil, nil, fmt.Errorf("render AppArmor profiles: %w", err)
+	}
+	for _, prof := range aaProfiles {
+		files = append(files, vm.GuestFile{
+			Path:    prof.Path,
+			Mode:    "0644",
+			Content: prof.Content,
+		})
+	}
+	var postCmds []string
+	aaUnit, err := security.RenderAppArmorLoaderUnit(spec)
+	if err != nil {
+		return nil, nil, fmt.Errorf("render AppArmor loader unit: %w", err)
+	}
+	if aaUnit != "" {
+		files = append(files, vm.GuestFile{
+			Path:    security.AppArmorLoaderUnitPath,
+			Mode:    "0644",
+			Content: aaUnit,
+		})
+		postCmds = append(postCmds, "systemctl enable berth-apparmor-userns.service")
+	}
+	return files, postCmds, nil
 }
 
 func runVMExec(ctx context.Context, args []string, d deps) error {
@@ -426,13 +560,14 @@ func runImage(ctx context.Context, args []string, d deps) error {
 
 func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer, d deps) int {
 	fs := newFlagSet("verify")
-	suite := fs.String("suite", verify.SuiteAll, "verification suite (all, host, transport, or single gate ID)")
+	suite := fs.String("suite", verify.SuiteAll, "verification suite (all, host, transport, cluster, or single gate ID)")
+	pkiDir := fs.String("pki-dir", "", "optional Edge PKI directory for V-B-PKI (default: <stateDir>/pki)")
 	asJSON := fs.Bool("json", false, "output verification report as JSON")
 	if err := parseFlagsNoTrailing(fs, args); err != nil {
 		_, _ = fmt.Fprintf(stderr, "berth: %v\n", err)
 		return 1
 	}
-	report, err := d.newVerifier().Run(ctx, *suite)
+	report, err := d.newVerifier(*pkiDir).Run(ctx, *suite)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "berth: %v\n", err)
 		return 1
@@ -474,4 +609,11 @@ func (d deps) log() *slog.Logger {
 		return d.logger
 	}
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func (d deps) nowTime() time.Time {
+	if d.now != nil {
+		return d.now().UTC()
+	}
+	return time.Now().UTC()
 }
